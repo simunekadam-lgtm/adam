@@ -1,0 +1,993 @@
+import React, { useMemo, useRef, useState, useEffect } from "react";
+import {
+  Upload,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
+  Brain,
+  AlertTriangle,
+  Trophy,
+  Save,
+  Trash2,
+  Clock3,
+  Scale,
+  Files,
+  Download,
+  Filter,
+  Target,
+  ListChecks,
+  TimerReset,
+  FileDown,
+  Star
+} from "lucide-react";
+import { motion } from "framer-motion";
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Progress } from "@/components/ui/progress";
+import { Badge } from "@/components/ui/badge";
+
+function shuffle(array) {
+  const arr = [...array];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function normalizeWhitespace(text) {
+  return text.replace(/\u00A0/g, " ").replace(/\s+/g, " ").replace(/\s([,.;:!?])/g, "$1").trim();
+}
+
+function stripLegalNoise(text) {
+  return text
+    .replace(/\bstrana\s+\d+\b/gi, "")
+    .replace(/\bSb\.\b/g, "Sb")
+    .replace(/\bČl\.\b/g, "Čl")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitIntoSentences(text) {
+  const cleaned = stripLegalNoise(normalizeWhitespace(text));
+  return cleaned
+    .split(/(?<=[.!?])\s+(?=[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ§])/u)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 50 && s.length < 320);
+}
+
+function splitIntoLegalUnits(text) {
+  const cleaned = stripLegalNoise(normalizeWhitespace(text));
+  const paragraphBlocks = cleaned
+    .split(/(?=§\s*\d+[a-zA-Z]?)/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const units = [];
+  for (const block of paragraphBlocks) {
+    const paragraphMatch = block.match(/^(§\s*\d+[a-zA-Z]?)/u);
+    const paragraph = paragraphMatch?.[1] || "Bez §";
+
+    const odstSplit = block.split(/(?=\(\d+\))/u).map((s) => s.trim()).filter(Boolean);
+    if (odstSplit.length > 1) {
+      for (const odstBlock of odstSplit) {
+        const odstMatch = odstBlock.match(/^\((\d+)\)/u);
+        const odst = odstMatch ? `odst. ${odstMatch[1]}` : "";
+
+        const pismSplit = odstBlock.split(/(?=písm\.\s*[a-z]\))/giu).map((s) => s.trim()).filter(Boolean);
+        if (pismSplit.length > 1) {
+          for (const pismBlock of pismSplit) {
+            const pismMatch = pismBlock.match(/^(písm\.\s*[a-z]\))/iu);
+            const pism = pismMatch?.[1] || "";
+            units.push({
+              paragraph,
+              odst,
+              pism,
+              label: [paragraph, odst, pism].filter(Boolean).join(", "),
+              text: pismBlock
+            });
+          }
+        } else {
+          units.push({
+            paragraph,
+            odst,
+            pism: "",
+            label: [paragraph, odst].filter(Boolean).join(", "),
+            text: odstBlock
+          });
+        }
+      }
+    } else {
+      units.push({ paragraph, odst: "", pism: "", label: paragraph, text: block });
+    }
+  }
+
+  return units.filter((u) => u.text.length > 40);
+}
+
+function pickKeyword(sentence) {
+  const candidates = sentence.match(/\b([A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽa-záčďéěíňóřšťúůýž][A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽa-záčďéěíňóřšťúůýž\-]{4,})\b/gu) || [];
+  const blacklist = new Set([
+    "kterého", "kterému", "zákona", "ustanovení", "ustanovením", "odstavce", "odstavec", "odst", "právních", "předpisů",
+    "povinnost", "povinnosti", "fyzická", "právnická", "osoba", "osoby", "řízení", "správní", "příspěvkové",
+    "organizace", "školy", "škola", "zaměstnanec", "zaměstnavatel", "pedagogický", "pracovník", "pracovníci",
+    "vzdělávání", "činnosti", "republiky", "ministerstvo", "orgán", "orgánu", "orgánem", "ustanovení",
+    "odstavec", "paragraf", "právo", "povinen", "povinna", "neprodleně", "písmeno", "bodu", "bod"
+  ]);
+  const ranked = candidates.filter((w) => !blacklist.has(w.toLowerCase()));
+  return ranked.sort((a, b) => b.length - a.length)[0] || null;
+}
+
+function sentenceToFalseVersion(sentence) {
+  const swaps = [
+    [/\bmusí\b/gi, "nemusí"],
+    [/\bje povinen\b/gi, "není povinen"],
+    [/\bnejméně\b/gi, "nejvýše"],
+    [/\bnejvýše\b/gi, "nejméně"],
+    [/\bmůže\b/gi, "nesmí"],
+    [/\bnesmí\b/gi, "může"],
+    [/\bpřed zahájením\b/gi, "po ukončení"],
+    [/\bdo 30 dnů\b/gi, "do 90 dnů"],
+    [/\bdo 15 dnů\b/gi, "do 60 dnů"],
+    [/\bdo 60 dnů\b/gi, "do 15 dnů"],
+    [/\bředitel\b/gi, "zřizovatel"],
+    [/\bzaměstnavatel\b/gi, "zaměstnanec"],
+    [/\bzaměstnanec\b/gi, "zaměstnavatel"]
+  ];
+  for (const [pattern, replacement] of swaps) {
+    if (pattern.test(sentence)) return sentence.replace(pattern, replacement);
+  }
+  const num = sentence.match(/\b\d+\b/);
+  if (num) return sentence.replace(num[0], String(Number(num[0]) + 7));
+  return sentence + " Toto ustanovení se použije pouze u vysokých škol.";
+}
+
+function buildDistractors(correct, corpus) {
+  const words = Array.from(new Set(
+    (corpus.match(/\b[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽa-záčďéěíňóřšťúůýž][A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽa-záčďéěíňóřšťúůýž\-]{4,}\b/gu) || [])
+      .filter((w) => w.toLowerCase() !== correct.toLowerCase())
+  ));
+  const similar = words.filter((w) => Math.abs(w.length - correct.length) <= 4).slice(0, 30);
+  const fallback = ["zřizovatel", "ředitel", "inspekce", "zaměstnavatel", "žák", "škola", "právnická osoba"];
+  const options = Array.from(new Set([...shuffle(similar), ...fallback])).filter((w) => w.toLowerCase() !== correct.toLowerCase());
+  return options.slice(0, 3);
+}
+
+function extractDeadlines(text) {
+  const patterns = [
+    /do\s+\d+\s+dnů/giu,
+    /nejpozději\s+do\s+\d+\s+dnů/giu,
+    /ve\s+lhůtě\s+\d+\s+dnů/giu,
+    /nejméně\s+\d+\s+dnů/giu,
+    /nejvýše\s+\d+\s+dnů/giu,
+    /do\s+\d+\s+pracovních\s+dnů/giu,
+    /ve\s+lhůtě\s+\d+\s+pracovních\s+dnů/giu
+  ];
+  const found = [];
+  for (const pattern of patterns) found.push(...(text.match(pattern) || []));
+  return Array.from(new Set(found));
+}
+
+function buildNumberDistractors(value) {
+  const numMatch = value.match(/\d+/);
+  if (!numMatch) return [];
+  const n = Number(numMatch[0]);
+  const candidates = [n + 5, n + 10, Math.max(1, n - 5), n * 2].filter((x) => x !== n);
+  return Array.from(new Set(candidates)).slice(0, 3).map((candidate) => value.replace(/\d+/, String(candidate)));
+}
+
+function makeId(sourceName, i) {
+  return `${sourceName}-${i}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getDifficulty(question) {
+  if (["structure-label", "paragraph-ref"].includes(question.qtype)) return "Těžká";
+  if (["deadline", "tf"].includes(question.qtype)) return "Střední";
+  return "Lehká";
+}
+
+function getPointsForDifficulty(difficulty) {
+  if (difficulty === "Těžká") return 3;
+  if (difficulty === "Střední") return 2;
+  return 1;
+}
+
+function generateQuestionsFromText(rawText, sourceName = "Soubor") {
+  const text = normalizeWhitespace(rawText);
+  const sentences = splitIntoSentences(text);
+  const legalUnits = splitIntoLegalUnits(text);
+  const deadlines = extractDeadlines(text);
+  const questions = [];
+  let id = 1;
+
+  for (const sentence of sentences) {
+    if (questions.length >= 18) break;
+    const keyword = pickKeyword(sentence);
+    if (keyword && keyword.length >= 5) {
+      const blanked = sentence.replace(new RegExp(`\\b${keyword}\\b`, "u"), "________");
+      const distractors = buildDistractors(keyword, text);
+      if (distractors.length >= 3) {
+        const q = {
+          id: makeId(sourceName, id++),
+          qtype: "mcq-keyword",
+          category: "Pojmy",
+          prompt: "Doplň chybějící pojem do věty.",
+          stem: blanked,
+          options: shuffle([keyword, ...distractors.slice(0, 3)]),
+          correctAnswer: keyword,
+          explanation: sentence,
+          source: sentence,
+          skill: keyword,
+          sourceName
+        };
+        q.difficulty = getDifficulty(q);
+        q.points = getPointsForDifficulty(q.difficulty);
+        questions.push(q);
+      }
+    }
+
+    if (/\b(musí|může|nesmí|je povinen|je oprávněn|nejméně|nejvýše|do \d+ dnů|ředitel|zaměstnavatel|zaměstnanec)\b/iu.test(sentence)) {
+      const isTrue = Math.random() > 0.45;
+      const q = {
+        id: makeId(sourceName, id++),
+        qtype: "tf",
+        category: "Porozumění ustanovení",
+        prompt: "Urči, zda je tvrzení pravdivé podle textu zákona.",
+        stem: isTrue ? sentence : sentenceToFalseVersion(sentence),
+        options: ["Pravda", "Nepravda"],
+        correctAnswer: isTrue ? "Pravda" : "Nepravda",
+        explanation: sentence,
+        source: sentence,
+        skill: "porozumění ustanovení",
+        sourceName
+      };
+      q.difficulty = getDifficulty(q);
+      q.points = getPointsForDifficulty(q.difficulty);
+      questions.push(q);
+    }
+  }
+
+  for (const unit of legalUnits.slice(0, 16)) {
+    const otherUnits = shuffle(legalUnits.filter((u) => u.label !== unit.label)).slice(0, 3);
+    if (otherUnits.length >= 3) {
+      const q1 = {
+        id: makeId(sourceName, id++),
+        qtype: "paragraph-ref",
+        category: "Paragrafy",
+        prompt: "Ke kterému ustanovení patří tento text?",
+        stem: unit.text.slice(0, 280),
+        options: shuffle([unit.label, ...otherUnits.map((u) => u.label)]),
+        correctAnswer: unit.label,
+        explanation: unit.text,
+        source: unit.text,
+        skill: "orientace ve struktuře zákona",
+        sourceName
+      };
+      q1.difficulty = getDifficulty(q1);
+      q1.points = getPointsForDifficulty(q1.difficulty);
+      questions.push(q1);
+    }
+
+    if (unit.label.includes("odst.")) {
+      const hidden = unit.text.replace(unit.label, "________");
+      const otherLabels = shuffle(legalUnits.map((u) => u.label).filter((label) => label !== unit.label)).slice(0, 3);
+      if (otherLabels.length >= 3) {
+        const q2 = {
+          id: makeId(sourceName, id++),
+          qtype: "structure-label",
+          category: "Paragrafy",
+          prompt: "Doplň správné označení ustanovení (§, odst., písm.).",
+          stem: hidden.slice(0, 280),
+          options: shuffle([unit.label, ...otherLabels]),
+          correctAnswer: unit.label,
+          explanation: unit.text,
+          source: unit.text,
+          skill: "§, odst., písm.",
+          sourceName
+        };
+        q2.difficulty = getDifficulty(q2);
+        q2.points = getPointsForDifficulty(q2.difficulty);
+        questions.push(q2);
+      }
+    }
+  }
+
+  for (const deadline of deadlines.slice(0, 10)) {
+    const sentence = sentences.find((s) => s.includes(deadline));
+    const distractors = buildNumberDistractors(deadline);
+    if (sentence && distractors.length >= 3) {
+      const q = {
+        id: makeId(sourceName, id++),
+        qtype: "deadline",
+        category: "Lhůty",
+        prompt: "Jaká lhůta je v ustanovení správně uvedena?",
+        stem: sentence.replace(deadline, "________"),
+        options: shuffle([deadline, ...distractors]),
+        correctAnswer: deadline,
+        explanation: sentence,
+        source: sentence,
+        skill: "lhůty a termíny",
+        sourceName
+      };
+      q.difficulty = getDifficulty(q);
+      q.points = getPointsForDifficulty(q.difficulty);
+      questions.push(q);
+    }
+  }
+
+  return shuffle(questions).slice(0, 36);
+}
+
+async function extractTextFromPdf(file) {
+  const pdfjsLib = await import("pdfjs-dist");
+  const workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
+  pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  let fullText = "";
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+    const pageText = content.items.map((item) => item.str).join(" ");
+    fullText += " " + pageText;
+  }
+  return normalizeWhitespace(fullText);
+}
+
+function AnswerOption({ option, selected, onClick, disabled }) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className={`w-full rounded-2xl border p-3 text-left transition ${selected ? "border-black bg-black text-white" : "bg-white hover:bg-slate-50"} ${disabled ? "cursor-default opacity-90" : ""}`}
+    >
+      {option}
+    </button>
+  );
+}
+
+function saveAttemptToStorage(attempt) {
+  const key = "pdf-law-quiz-history";
+  const current = JSON.parse(localStorage.getItem(key) || "[]");
+  localStorage.setItem(key, JSON.stringify([attempt, ...current].slice(0, 30)));
+}
+
+function loadAttemptsFromStorage() {
+  try {
+    return JSON.parse(localStorage.getItem("pdf-law-quiz-history") || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function loadMistakesBank() {
+  try {
+    return JSON.parse(localStorage.getItem("pdf-law-quiz-mistakes") || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveMistakesBank(mistakes) {
+  localStorage.setItem("pdf-law-quiz-mistakes", JSON.stringify(mistakes.slice(0, 200)));
+}
+
+function downloadJson(data, fileName) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function exportMistakesToWord(incorrect) {
+  const html = `
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>Chyby z testu</title>
+      </head>
+      <body>
+        <h1>Souhrn chyb z testu</h1>
+        ${incorrect.map((item, i) => `
+          <h2>Chyba ${i + 1}</h2>
+          <p><strong>Kategorie:</strong> ${item.category}</p>
+          <p><strong>Obtížnost:</strong> ${item.difficulty} (${item.points} bod${item.points === 1 ? "" : item.points < 5 ? "y" : "ů"})</p>
+          <p><strong>Soubor:</strong> ${item.sourceName}</p>
+          <p><strong>Otázka:</strong> ${item.stem}</p>
+          <p><strong>Tvoje odpověď:</strong> ${item.userAnswer || "bez odpovědi"}</p>
+          <p><strong>Správná odpověď:</strong> ${item.correctAnswer}</p>
+          <p><strong>Správné znění:</strong> ${item.explanation}</p>
+          <hr />
+        `).join("")}
+      </body>
+    </html>
+  `;
+  const blob = new Blob([html], { type: "application/msword" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "chyby-z-testu.doc";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function exportMistakesToPdf(incorrect) {
+  const jsPDFModule = await import("jspdf");
+  const { jsPDF } = jsPDFModule;
+  const doc = new jsPDF();
+  let y = 15;
+  doc.setFontSize(16);
+  doc.text("Souhrn chyb z testu", 14, y);
+  y += 10;
+  doc.setFontSize(10);
+
+  for (let i = 0; i < incorrect.length; i++) {
+    const item = incorrect[i];
+    const lines = [
+      `Chyba ${i + 1}`,
+      `Kategorie: ${item.category}`,
+      `Obtížnost: ${item.difficulty} (${item.points} b.)`,
+      `Soubor: ${item.sourceName}`,
+      `Otázka: ${item.stem}`,
+      `Tvoje odpověď: ${item.userAnswer || "bez odpovědi"}`,
+      `Správná odpověď: ${item.correctAnswer}`,
+      `Správné znění: ${item.explanation}`,
+      ""
+    ];
+
+    for (const line of lines) {
+      const wrapped = doc.splitTextToSize(line, 180);
+      if (y + wrapped.length * 6 > 280) {
+        doc.addPage();
+        y = 15;
+      }
+      doc.text(wrapped, 14, y);
+      y += wrapped.length * 6;
+    }
+    y += 4;
+  }
+
+  doc.save("chyby-z-testu.pdf");
+}
+
+const FILTERS = ["Vše", "Lhůty", "Paragrafy", "Pojmy"];
+const TIME_LIMIT_OPTIONS = [0, 5, 10, 15, 20, 30];
+
+function filterQuestionsByMode(questions, mode) {
+  if (mode === "Lhůty") return questions.filter((q) => q.category === "Lhůty");
+  if (mode === "Paragrafy") return questions.filter((q) => q.category === "Paragrafy");
+  if (mode === "Pojmy") return questions.filter((q) => q.category === "Pojmy");
+  return questions;
+}
+
+function formatTime(seconds) {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export default function PdfLawQuizApp() {
+  const [fileNames, setFileNames] = useState([]);
+  const [documents, setDocuments] = useState([]);
+  const [questions, setQuestions] = useState([]);
+  const [allQuestions, setAllQuestions] = useState([]);
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [answers, setAnswers] = useState({});
+  const [submitted, setSubmitted] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [history, setHistory] = useState([]);
+  const [mistakesBank, setMistakesBank] = useState([]);
+  const [questionFilter, setQuestionFilter] = useState("Vše");
+  const [practiceMistakesOnly, setPracticeMistakesOnly] = useState(false);
+  const [timeLimitMinutes, setTimeLimitMinutes] = useState(0);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    setHistory(loadAttemptsFromStorage());
+    setMistakesBank(loadMistakesBank());
+  }, []);
+
+  useEffect(() => {
+    if (!timerRunning || submitted || secondsLeft <= 0) return;
+    const interval = setInterval(() => {
+      setSecondsLeft((prev) => prev - 1);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [timerRunning, secondsLeft, submitted]);
+
+  useEffect(() => {
+    if (timerRunning && secondsLeft === 0 && questions.length && !submitted && timeLimitMinutes > 0) {
+      setSubmitted(true);
+      setTimerRunning(false);
+    }
+  }, [timerRunning, secondsLeft, submitted, questions.length, timeLimitMinutes]);
+
+  const currentQuestion = questions[currentIndex];
+  const answeredCount = Object.keys(answers).length;
+  const progress = questions.length ? Math.round((answeredCount / questions.length) * 100) : 0;
+
+  const results = useMemo(() => {
+    if (!submitted || !questions.length) return null;
+    const detailed = questions.map((q) => {
+      const userAnswer = answers[q.id];
+      const isCorrect = userAnswer === q.correctAnswer;
+      return { ...q, userAnswer, isCorrect };
+    });
+    const correct = detailed.filter((q) => q.isCorrect).length;
+    const incorrect = detailed.filter((q) => !q.isCorrect);
+    const weakCategories = Object.entries(
+      incorrect.reduce((acc, item) => {
+        acc[item.category] = (acc[item.category] || 0) + 1;
+        return acc;
+      }, {})
+    ).sort((a, b) => b[1] - a[1]);
+    const totalPoints = detailed.reduce((sum, q) => sum + q.points, 0);
+    const earnedPoints = detailed.filter((q) => q.isCorrect).reduce((sum, q) => sum + q.points, 0);
+    return {
+      correct,
+      total: detailed.length,
+      percent: Math.round((correct / detailed.length) * 100),
+      incorrect,
+      detailed,
+      weakCategories,
+      totalPoints,
+      earnedPoints,
+      weightedPercent: totalPoints ? Math.round((earnedPoints / totalPoints) * 100) : 0
+    };
+  }, [submitted, questions, answers]);
+
+  useEffect(() => {
+    if (submitted && results) {
+      const attempt = {
+        createdAt: new Date().toISOString(),
+        files: fileNames,
+        score: results.percent,
+        weightedScore: results.weightedPercent,
+        earnedPoints: results.earnedPoints,
+        totalPoints: results.totalPoints,
+        correct: results.correct,
+        total: results.total,
+        weakCategories: results.weakCategories,
+        timeLimitMinutes,
+        mistakes: results.incorrect.map((item) => ({
+          id: item.id,
+          category: item.category,
+          qtype: item.qtype,
+          prompt: item.prompt,
+          question: item.stem,
+          options: item.options,
+          yourAnswer: item.userAnswer || "bez odpovědi",
+          correctAnswer: item.correctAnswer,
+          explanation: item.explanation,
+          sourceName: item.sourceName,
+          skill: item.skill,
+          difficulty: item.difficulty,
+          points: item.points
+        }))
+      };
+      saveAttemptToStorage(attempt);
+      setHistory(loadAttemptsFromStorage());
+
+      const mergedMistakes = [...results.incorrect.map((item) => ({
+        id: `mistake-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        category: item.category,
+        qtype: item.qtype,
+        prompt: item.prompt,
+        stem: item.stem,
+        options: item.options,
+        correctAnswer: item.correctAnswer,
+        explanation: item.explanation,
+        sourceName: item.sourceName,
+        skill: item.skill,
+        difficulty: item.difficulty,
+        points: item.points
+      })), ...loadMistakesBank()];
+      const uniqueMistakes = [];
+      const seen = new Set();
+      for (const m of mergedMistakes) {
+        const key = `${m.stem}|${m.correctAnswer}|${m.sourceName}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          uniqueMistakes.push(m);
+        }
+      }
+      saveMistakesBank(uniqueMistakes);
+      setMistakesBank(uniqueMistakes);
+    }
+  }, [submitted, results, fileNames, timeLimitMinutes]);
+
+  async function handleFileChange(event) {
+    const files = Array.from(event.target.files || []);
+    if (!files.length) return;
+    setLoading(true);
+    setError("");
+    setSubmitted(false);
+    setAnswers({});
+    setQuestions([]);
+    setAllQuestions([]);
+    setCurrentIndex(0);
+    setPracticeMistakesOnly(false);
+    setTimerRunning(false);
+
+    try {
+      const processedDocs = [];
+      for (const file of files) {
+        const text = await extractTextFromPdf(file);
+        processedDocs.push({ name: file.name, text });
+      }
+      const generated = processedDocs.flatMap((doc) => generateQuestionsFromText(doc.text, doc.name));
+      if (generated.length < 5) throw new Error("Z nahraných PDF se nepodařilo získat dostatek souvislého textu pro tvorbu kvalitního testu.");
+
+      const filtered = filterQuestionsByMode(shuffle(generated), questionFilter).slice(0, 30);
+      if (!filtered.length) throw new Error("Pro zvolený filtr se nepodařilo vytvořit žádné otázky. Zkus jiný filtr nebo jiné PDF.");
+
+      setDocuments(processedDocs);
+      setFileNames(processedDocs.map((d) => d.name));
+      setAllQuestions(generated);
+      setQuestions(filtered);
+      if (timeLimitMinutes > 0) {
+        setSecondsLeft(timeLimitMinutes * 60);
+        setTimerRunning(true);
+      }
+    } catch (e) {
+      setError(e.message || "Nepodařilo se zpracovat PDF soubory.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function applyCurrentFilter(nextFilter) {
+    setQuestionFilter(nextFilter);
+    setSubmitted(false);
+    setAnswers({});
+    setCurrentIndex(0);
+    setPracticeMistakesOnly(false);
+    const filtered = filterQuestionsByMode(shuffle(allQuestions), nextFilter).slice(0, 30);
+    setQuestions(filtered);
+    if (timeLimitMinutes > 0 && filtered.length) {
+      setSecondsLeft(timeLimitMinutes * 60);
+      setTimerRunning(true);
+    }
+  }
+
+  function handleAnswer(option) {
+    if (!currentQuestion || submitted) return;
+    setAnswers((prev) => ({ ...prev, [currentQuestion.id]: option }));
+  }
+
+  function handleSubmitQuiz() {
+    setSubmitted(true);
+    setTimerRunning(false);
+  }
+
+  function resetQuiz() {
+    const regenerated = documents.flatMap((doc) => generateQuestionsFromText(doc.text, doc.name));
+    setAllQuestions(regenerated);
+    const filtered = filterQuestionsByMode(shuffle(regenerated), questionFilter).slice(0, 30);
+    setQuestions(filtered);
+    setAnswers({});
+    setSubmitted(false);
+    setCurrentIndex(0);
+    setPracticeMistakesOnly(false);
+    if (timeLimitMinutes > 0 && filtered.length) {
+      setSecondsLeft(timeLimitMinutes * 60);
+      setTimerRunning(true);
+    } else {
+      setSecondsLeft(0);
+      setTimerRunning(false);
+    }
+  }
+
+  function startMistakesPractice() {
+    const filteredMistakes = filterQuestionsByMode(shuffle(mistakesBank), questionFilter).slice(0, 30);
+    if (!filteredMistakes.length) {
+      setError("V bance chyb zatím nejsou otázky pro tento režim nebo vybraný filtr.");
+      return;
+    }
+    setError("");
+    setPracticeMistakesOnly(true);
+    setSubmitted(false);
+    setAnswers({});
+    setCurrentIndex(0);
+    setQuestions(filteredMistakes);
+    if (timeLimitMinutes > 0) {
+      setSecondsLeft(timeLimitMinutes * 60);
+      setTimerRunning(true);
+    } else {
+      setSecondsLeft(0);
+      setTimerRunning(false);
+    }
+  }
+
+  function clearHistory() {
+    localStorage.removeItem("pdf-law-quiz-history");
+    setHistory([]);
+  }
+
+  function clearMistakesBank() {
+    localStorage.removeItem("pdf-law-quiz-mistakes");
+    setMistakesBank([]);
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 p-6">
+      <div className="mx-auto grid max-w-7xl gap-6 lg:grid-cols-[1.15fr_0.85fr]">
+        <div className="space-y-6">
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+            <Card className="rounded-3xl border-0 shadow-sm">
+              <CardHeader>
+                <div className="flex items-center gap-3">
+                  <div className="rounded-2xl bg-black p-3 text-white"><Brain className="h-6 w-6" /></div>
+                  <div>
+                    <CardTitle className="text-2xl">Generátor testů ze zákonů v PDF</CardTitle>
+                    <CardDescription>Nahraj jeden nebo více PDF souborů. Aplikace vytvoří otázky na pojmy, paragrafy, lhůty i konkrétní strukturu ustanovení.</CardDescription>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="rounded-3xl border border-dashed bg-white p-6">
+                  <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <div className="text-base font-semibold">Vyber PDF soubory</div>
+                      <div className="text-sm text-slate-500">Můžeš nahrát více zákonů nebo více částí jednoho zákona najednou.</div>
+                    </div>
+                    <div className="flex gap-3">
+                      <Input ref={inputRef} type="file" multiple accept="application/pdf" className="hidden" onChange={handleFileChange} />
+                      <Button className="rounded-2xl" onClick={() => inputRef.current?.click()}><Upload className="mr-2 h-4 w-4" />Nahrát PDF</Button>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 grid gap-4 md:grid-cols-2">
+                    <div>
+                      <div className="mb-2 flex items-center gap-2 text-sm font-medium"><Filter className="h-4 w-4" />Typ otázek</div>
+                      <div className="flex flex-wrap gap-2">
+                        {FILTERS.map((filter) => (
+                          <Button key={filter} variant={questionFilter === filter ? "default" : "outline"} className="rounded-2xl" onClick={() => applyCurrentFilter(filter)}>
+                            {filter}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="mb-2 flex items-center gap-2 text-sm font-medium"><TimerReset className="h-4 w-4" />Časový limit</div>
+                      <div className="flex flex-wrap gap-2">
+                        {TIME_LIMIT_OPTIONS.map((minutes) => (
+                          <Button
+                            key={minutes}
+                            variant={timeLimitMinutes === minutes ? "default" : "outline"}
+                            className="rounded-2xl"
+                            onClick={() => {
+                              setTimeLimitMinutes(minutes);
+                              if (questions.length && !submitted && minutes > 0) {
+                                setSecondsLeft(minutes * 60);
+                                setTimerRunning(true);
+                              }
+                              if (minutes === 0) {
+                                setSecondsLeft(0);
+                                setTimerRunning(false);
+                              }
+                            }}
+                          >
+                            {minutes === 0 ? "Bez limitu" : `${minutes} min`}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {!!fileNames.length && (
+                    <div className="mt-4 grid gap-2">
+                      {fileNames.map((name) => (
+                        <div key={name} className="flex items-center gap-2 rounded-2xl bg-slate-50 p-3 text-sm"><Files className="h-4 w-4" /><span className="font-medium">{name}</span></div>
+                      ))}
+                    </div>
+                  )}
+
+                  {loading && <div className="mt-4 rounded-2xl bg-slate-50 p-4 text-sm">Zpracovávám PDF a připravuji testové otázky…</div>}
+                  {error && <div className="mt-4 rounded-2xl bg-red-50 p-4 text-sm text-red-700">{error}</div>}
+                </div>
+
+                {!!questions.length && !submitted && (
+                  <div className="space-y-3 rounded-3xl bg-white p-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm text-slate-500">Průběh testu {practiceMistakesOnly ? "• režim jen z chyb" : ""}</div>
+                        <div className="text-lg font-semibold">Otázka {currentIndex + 1} z {questions.length}</div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {timeLimitMinutes > 0 && <Badge variant="destructive" className="rounded-xl px-3 py-1 text-sm">⏱ {formatTime(secondsLeft)}</Badge>}
+                        <Badge variant="secondary" className="rounded-xl px-3 py-1 text-sm">{progress}% hotovo</Badge>
+                      </div>
+                    </div>
+                    <Progress value={progress} className="h-2" />
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </motion.div>
+
+          {!!currentQuestion && !submitted && (
+            <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+              <Card className="rounded-3xl border-0 shadow-sm">
+                <CardHeader>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge className="rounded-xl">{currentQuestion.category}</Badge>
+                    <Badge variant="outline" className="rounded-xl">{currentQuestion.sourceName}</Badge>
+                    {currentQuestion.skill && <Badge variant="secondary" className="rounded-xl">{currentQuestion.skill}</Badge>}
+                    <Badge variant="outline" className="rounded-xl"><Star className="mr-1 h-3 w-3" />{currentQuestion.difficulty}</Badge>
+                    <Badge variant="outline" className="rounded-xl">{currentQuestion.points} b.</Badge>
+                  </div>
+                  <CardTitle className="text-xl pt-2">{currentQuestion.prompt}</CardTitle>
+                  <CardDescription>
+                    {currentQuestion.qtype === "deadline" && "Zaměřeno na lhůty a termíny."}
+                    {currentQuestion.qtype === "paragraph-ref" && "Zaměřeno na přiřazení správného ustanovení."}
+                    {currentQuestion.qtype === "structure-label" && "Zaměřeno na strukturu §, odst. a písm."}
+                    {currentQuestion.qtype === "mcq-keyword" && "Zaměřeno na klíčové pojmy."}
+                    {currentQuestion.qtype === "tf" && "Zaměřeno na porozumění právnímu ustanovení."}
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-5">
+                  <div className="rounded-2xl bg-slate-50 p-5 text-base leading-7">{currentQuestion.stem}</div>
+                  <div className="grid gap-3">
+                    {currentQuestion.options.map((option) => (
+                      <AnswerOption key={option} option={option} selected={answers[currentQuestion.id] === option} onClick={() => handleAnswer(option)} disabled={submitted} />
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    <Button variant="outline" className="rounded-2xl" onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))} disabled={currentIndex === 0}>Předchozí</Button>
+                    <Button variant="outline" className="rounded-2xl" onClick={() => setCurrentIndex((i) => Math.min(questions.length - 1, i + 1))} disabled={currentIndex === questions.length - 1}>Další</Button>
+                    <Button className="rounded-2xl" onClick={handleSubmitQuiz} disabled={answeredCount < questions.length}>Vyhodnotit test</Button>
+                  </div>
+                  {answeredCount < questions.length && <div className="text-sm text-slate-500">Pro vyhodnocení odpověz na všechny otázky. Zodpovězeno: {answeredCount}/{questions.length}</div>}
+                </CardContent>
+              </Card>
+            </motion.div>
+          )}
+        </div>
+
+        <div className="space-y-6">
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+            <Card className="rounded-3xl border-0 shadow-sm">
+              <CardHeader>
+                <CardTitle>Co je nově</CardTitle>
+                <CardDescription>Aplikace je rozšířená pro praktičtější studium právních předpisů.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4 text-sm leading-6 text-slate-600">
+                <div className="flex items-start gap-3"><Clock3 className="mt-1 h-4 w-4" /> Časový limit pro celý test.</div>
+                <div className="flex items-start gap-3"><Star className="mt-1 h-4 w-4" /> Bodování podle obtížnosti otázek.</div>
+                <div className="flex items-start gap-3"><FileDown className="mt-1 h-4 w-4" /> Export chyb do PDF a Wordu.</div>
+              </CardContent>
+            </Card>
+          </motion.div>
+
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+            <Card className="rounded-3xl border-0 shadow-sm">
+              <CardHeader>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <CardTitle>Banka chyb</CardTitle>
+                    <CardDescription>Trénink jen z toho, co se ti dříve nepovedlo.</CardDescription>
+                  </div>
+                  <Button variant="ghost" className="rounded-2xl" onClick={clearMistakesBank}><Trash2 className="h-4 w-4" /></Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="rounded-2xl bg-slate-50 p-4 text-sm">Uložené chybové otázky: <span className="font-semibold">{mistakesBank.length}</span></div>
+                <Button className="w-full rounded-2xl" onClick={startMistakesPractice} disabled={!mistakesBank.length}><Target className="mr-2 h-4 w-4" />Spustit režim jen z chyb</Button>
+              </CardContent>
+            </Card>
+          </motion.div>
+
+          {submitted && results && (
+            <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
+              <Card className="rounded-3xl border-0 shadow-sm">
+                <CardHeader>
+                  <div className="flex items-center gap-3">
+                    <div className="rounded-2xl bg-black p-3 text-white"><Trophy className="h-6 w-6" /></div>
+                    <div>
+                      <CardTitle>Souhrn výsledků</CardTitle>
+                      <CardDescription>Okamžitá zpětná vazba k tomu, co si ještě zopakovat.</CardDescription>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="rounded-2xl bg-slate-50 p-4"><div className="text-sm text-slate-500">Úspěšnost</div><div className="text-3xl font-bold">{results.percent}%</div></div>
+                    <div className="rounded-2xl bg-slate-50 p-4"><div className="text-sm text-slate-500">Vážené skóre</div><div className="text-3xl font-bold">{results.weightedPercent}%</div></div>
+                    <div className="rounded-2xl bg-slate-50 p-4"><div className="text-sm text-slate-500">Správně</div><div className="text-3xl font-bold">{results.correct}</div></div>
+                    <div className="rounded-2xl bg-slate-50 p-4"><div className="text-sm text-slate-500">Body</div><div className="text-3xl font-bold">{results.earnedPoints}/{results.totalPoints}</div></div>
+                  </div>
+
+                  {!!results.weakCategories.length && (
+                    <div className="rounded-2xl bg-amber-50 p-4 text-sm">
+                      <div className="font-semibold mb-2">Nejslabší oblasti</div>
+                      <div className="flex flex-wrap gap-2">
+                        {results.weakCategories.map(([category, count]) => (
+                          <Badge key={category} variant="secondary" className="rounded-xl">{category}: {count}</Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-3">
+                    <Button className="rounded-2xl" onClick={resetQuiz}><RefreshCw className="mr-2 h-4 w-4" />Vytvořit nový test</Button>
+                    <Button variant="outline" className="rounded-2xl" onClick={startMistakesPractice} disabled={!mistakesBank.length}><Target className="mr-2 h-4 w-4" />Procvičit chyby</Button>
+                    <Button variant="outline" className="rounded-2xl" onClick={() => exportMistakesToPdf(results.incorrect)} disabled={!results.incorrect.length}><FileDown className="mr-2 h-4 w-4" />Export PDF</Button>
+                    <Button variant="outline" className="rounded-2xl" onClick={() => exportMistakesToWord(results.incorrect)} disabled={!results.incorrect.length}><FileDown className="mr-2 h-4 w-4" />Export Word</Button>
+                    <Button variant="outline" className="rounded-2xl" onClick={() => downloadJson(history, "historie-vysledku-testu.json")}><Download className="mr-2 h-4 w-4" />Export historie</Button>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card className="rounded-3xl border-0 shadow-sm">
+                <CardHeader>
+                  <CardTitle>Co si zopakovat</CardTitle>
+                  <CardDescription>U každé chyby vidíš svou odpověď, správnou odpověď a původní větu ze zákona.</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {results.incorrect.length === 0 ? (
+                    <div className="rounded-2xl bg-emerald-50 p-4 text-emerald-700">Skvělé. Všechny odpovědi byly správně.</div>
+                  ) : (
+                    results.incorrect.map((item, index) => (
+                      <div key={item.id} className="rounded-3xl border p-4">
+                        <div className="mb-2 flex items-center gap-2 font-semibold"><AlertTriangle className="h-4 w-4" />Chyba {index + 1}</div>
+                        <div className="mb-2 flex flex-wrap gap-2">
+                          <Badge className="rounded-xl">{item.category}</Badge>
+                          <Badge variant="outline" className="rounded-xl">{item.sourceName}</Badge>
+                          <Badge variant="outline" className="rounded-xl"><Star className="mr-1 h-3 w-3" />{item.difficulty}</Badge>
+                          <Badge variant="outline" className="rounded-xl">{item.points} b.</Badge>
+                        </div>
+                        <div className="space-y-2 text-sm leading-6">
+                          <div><span className="font-semibold">Otázka:</span> {item.stem}</div>
+                          <div className="flex items-center gap-2 text-red-600"><XCircle className="h-4 w-4" />Tvoje odpověď: {item.userAnswer || "bez odpovědi"}</div>
+                          <div className="flex items-center gap-2 text-emerald-700"><CheckCircle2 className="h-4 w-4" />Správná odpověď: {item.correctAnswer}</div>
+                          <div className="rounded-2xl bg-slate-50 p-3"><div className="font-semibold">Správné znění podle textu:</div><div>{item.explanation}</div></div>
+                          <div className="text-slate-500">Doporučení k opakování: zaměř se na oblast <span className="font-semibold">{item.skill}</span> a projdi si podobná ustanovení znovu.</div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </CardContent>
+              </Card>
+            </motion.div>
+          )}
+
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+            <Card className="rounded-3xl border-0 shadow-sm">
+              <CardHeader>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <CardTitle>Historie výsledků</CardTitle>
+                    <CardDescription>Výsledky se ukládají lokálně v prohlížeči.</CardDescription>
+                  </div>
+                  <Button variant="ghost" className="rounded-2xl" onClick={clearHistory}><Trash2 className="h-4 w-4" /></Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {!history.length ? (
+                  <div className="rounded-2xl bg-slate-50 p-4 text-sm text-slate-500">Zatím tu nejsou žádné uložené pokusy.</div>
+                ) : (
+                  history.slice(0, 6).map((item, index) => (
+                    <div key={`${item.createdAt}-${index}`} className="rounded-2xl border p-3 text-sm">
+                      <div className="font-semibold">{item.score}% • váženě {item.weightedScore ?? item.score}%</div>
+                      <div className="text-slate-500">{new Date(item.createdAt).toLocaleString("cs-CZ")}</div>
+                      <div className="mt-1 text-slate-600">{item.files.join(", ")}</div>
+                      <div className="mt-1 text-slate-500">Body: {item.earnedPoints ?? 0}/{item.totalPoints ?? 0}{item.timeLimitMinutes ? ` • limit ${item.timeLimitMinutes} min` : ""}</div>
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+          </motion.div>
+        </div>
+      </div>
+    </div>
+  );
+}
